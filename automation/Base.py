@@ -18,24 +18,38 @@ from pydrive.auth import GoogleAuth
 from pydrive.drive import GoogleDrive
 from pymiere.wrappers import time_from_seconds
 
-gauth = GoogleAuth()
-# Try to load saved client credentials
-gauth.LoadCredentialsFile("credentials")
-if gauth.credentials is None:
-    # Authenticate if they're not there
-    gauth.LocalWebserverAuth()
-elif gauth.access_token_expired:
-    # Refresh them if expired
-    gauth.Refresh()
-else:
-    # Initialize the saved creds
-    gauth.Authorize()
-# Save the current credentials to a file
-gauth.SaveCredentialsFile("credentials")
-drive = GoogleDrive(gauth)
+# Lazy initialization for Google Drive
+_drive = None
+_gauth = None
 
-# add font to matplotlib
-font_manager.fontManager.addfont("gen.ttf")
+
+def _get_drive():
+    """Get or initialize Google Drive instance."""
+    global _drive, _gauth
+    if _drive is None:
+        _gauth = GoogleAuth()
+        # Try to load saved client credentials
+        _gauth.LoadCredentialsFile("credentials")
+        if _gauth.credentials is None:
+            # Authenticate if they're not there
+            _gauth.LocalWebserverAuth()
+        elif _gauth.access_token_expired:
+            # Refresh them if expired
+            _gauth.Refresh()
+        else:
+            # Initialize the saved creds
+            _gauth.Authorize()
+        # Save the current credentials to a file
+        _gauth.SaveCredentialsFile("credentials")
+        _drive = GoogleDrive(_gauth)
+    return _drive
+
+
+# Add font to matplotlib (only if font file exists)
+try:
+    font_manager.fontManager.addfont("gen.ttf")
+except (OSError, FileNotFoundError):
+    pass
 
 
 class Base:
@@ -57,30 +71,33 @@ class Base:
         self.result_movie_path = None
 
     def check_interval(self, _time):
-
+        """Check if the article is within the specified interval."""
         cur_time = int(time.time())
 
         try:
             dt = datetime.datetime.fromisoformat(_time)
-        except:  # noqa
-            temp = re.findall(r"\d+", _time)[:5]
-            temp = f"{temp[0]}-{temp[1]}-{temp[2]}T{temp[3]}:{temp[4]}:00+09:00"
-            dt = datetime.datetime.fromisoformat(temp)
+        except (ValueError, AttributeError):
+            try:
+                temp = re.findall(r"\d+", _time)[:5]
+                if len(temp) < 5:
+                    return False
+                temp = f"{temp[0]}-{temp[1]}-{temp[2]}T{temp[3]}:{temp[4]}:00+09:00"
+                dt = datetime.datetime.fromisoformat(temp)
+            except (ValueError, IndexError, AttributeError):
+                return False
 
         if cur_time - dt.timestamp() > 60 * self.interval:
             return False
         return True
 
     def check_gif(self, local_path):
-        gif = Image.open(local_path)
+        """Check if an image is an animated GIF."""
         try:
+            gif = Image.open(local_path)
             gif.seek(1)
-        except:  # noqa
-            isanimated = False
-        else:
-            isanimated = True
-
-        return isanimated
+            return True
+        except (OSError, EOFError, AttributeError):
+            return False
 
     def text_to_rgba(self, _text, path, *, dpi, **kwargs):
         # To convert a text string to an image, we can:
@@ -103,57 +120,60 @@ class Base:
         plt.imsave(path, rgba)
 
     def gif_to_jpg(self, local_path):
+        """Convert animated GIF to static JPG (first frame)."""
         try:
             im = Image.open(local_path)
-        except OSError:
-            print("Cant load", local_path)
-        i = 0
-        mypalette = im.getpalette()
+            mypalette = im.getpalette()
 
-        try:
-            while 1:
+            try:
                 im.putpalette(mypalette)
                 new_im = Image.new("RGB", im.size)
                 new_im.paste(im)
                 new_im.save(local_path)
-
-                i += 1
-                im.seek(im.tell() + 1)
-
-        except:  # noqa
-            pass
-
-        return
+            except (OSError, EOFError, AttributeError):
+                # If conversion fails, try to save first frame directly
+                new_im = Image.new("RGB", im.size)
+                new_im.paste(im)
+                new_im.save(local_path)
+        except (OSError, FileNotFoundError) as e:
+            print(f"Cannot load {local_path}: {e}")
 
     def convert_img(self, local_path):
+        """Convert image to RGB format."""
         try:
             im = Image.open(local_path)
-        except OSError:
-            print("can't load", local_path)
-        new_im = Image.new("RGB", im.size)
-        new_im.paste(im)
-        new_im.save(local_path)
+            new_im = Image.new("RGB", im.size)
+            new_im.paste(im)
+            new_im.save(local_path)
+        except (OSError, FileNotFoundError) as e:
+            print(f"Cannot convert image {local_path}: {e}")
 
     def download_upload_img(self, path: str, driver_id: str, link: str, name: str):
+        """Download image, convert if needed, and upload to Google Drive."""
+        file_path = os.path.join(path, name)
         try:
-            # download image
-            r = requests.get(link, stream=True)
+            # Download image
+            r = requests.get(link, stream=True, timeout=30)
+            r.raise_for_status()
             r.raw.decode_content = True
-            # save image
-            with open(f"{path}/{name}", "wb") as f:
+            # Save image
+            with open(file_path, "wb") as f:
                 shutil.copyfileobj(r.raw, f)
-        except:  # noqa
+        except (requests.RequestException, OSError, IOError) as e:
+            print(f"Failed to download image {link}: {e}")
             return
 
-        # if gif, change to jpg because premiere dosen't support animated image
-        gif_flag = self.check_gif(f"{path}/{name}")
-        if gif_flag:
-            self.gif_to_jpg(f"{path}/{name}")
+        # If gif, change to jpg because premiere doesn't support animated image
+        if self.check_gif(file_path):
+            self.gif_to_jpg(file_path)
         else:
-            self.convert_img(f"{path}/{name}")
+            self.convert_img(file_path)
 
-        # upload to google drive
-        self.upload_file(driver_id, f"{path}/{name}")
+        # Upload to Google Drive
+        try:
+            self.upload_file(driver_id, file_path)
+        except Exception as e:
+            print(f"Failed to upload image {file_path}: {e}")
 
     def save_upload_audio(self, local_path: str, driver_id: str, text: str):
         # servide url convert txt to speech
@@ -170,19 +190,22 @@ class Base:
             "kanji": text,
         }
         headers = {
-            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko)"
-            " Chrome/110.0.0.0 Safari/537.36"
-            "",
-            # 'From': 'youremail@domain.example'  # This is another valid field
+            "User-Agent": (
+                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+                "(KHTML, like Gecko) Chrome/110.0.0.0 Safari/537.36"
+            )
         }
 
-        # download and upload audio
-        resp = requests.get(url=api_url, params=params, headers=headers)
-        with open(local_path, "wb") as f:
-            f.write(resp.content)
-        self.upload_file(driver_id, local_path)
-        self.all_comment += text + "\n"
-        return
+        # Download and upload audio
+        try:
+            resp = requests.get(url=api_url, params=params, headers=headers, timeout=30)
+            resp.raise_for_status()
+            with open(local_path, "wb") as f:
+                f.write(resp.content)
+            self.upload_file(driver_id, local_path)
+            self.all_comment += text + "\n"
+        except (requests.RequestException, OSError, IOError) as e:
+            print(f"Failed to generate/upload audio for text: {e}")
 
     def save_upload_txt(self, local_path: str, driver_id: str, txt: str):
         # cut text
@@ -194,24 +217,34 @@ class Base:
         return
 
     def create_driver_directory(self, directory_name: str, parent_id="root"):
+        """Create a directory in Google Drive."""
         file_metadata = {
             "title": directory_name,
-            # "parents": [{"id": parent_id}],
             "mimeType": "application/vnd.google-apps.folder",
         }
         if parent_id != "root":
             file_metadata["parents"] = [{"id": parent_id}]
-        folder = drive.CreateFile(file_metadata)
-        folder.Upload()
-        return folder["id"]
+        try:
+            drive = _get_drive()
+            folder = drive.CreateFile(file_metadata)
+            folder.Upload()
+            return folder["id"]
+        except Exception as e:
+            print(f"Failed to create directory {directory_name}: {e}")
+            raise
 
     def upload_file(self, driver_id: str, local_path: str):
-        file_name = local_path.split("/")[-1]
-        file_name = file_name.split("\\")[-1]
-        file = drive.CreateFile({"title": file_name, "parents": [{"id": driver_id}]})
-        file.SetContentFile(local_path)
-        file.Upload()
-        return file["id"]
+        """Upload a file to Google Drive."""
+        file_name = os.path.basename(local_path)
+        try:
+            drive = _get_drive()
+            file = drive.CreateFile({"title": file_name, "parents": [{"id": driver_id}]})
+            file.SetContentFile(local_path)
+            file.Upload()
+            return file["id"]
+        except Exception as e:
+            print(f"Failed to upload file {local_path}: {e}")
+            raise
 
     def run():
         pass
@@ -282,7 +315,8 @@ class Base:
                     self.comment_driver_id,
                     item,
                 )
-            except:  # noqa
+            except Exception as e:
+                print(f"Error processing comment {item}: {e}")
                 name_idx -= 1
                 continue
         self.save_upload_txt(
@@ -341,12 +375,12 @@ class Base:
 
         for x in range(20):
             try:
-                assert pymiere.objects.app.isDocumentOpen(), "loading"
-                break
-            except:  # noqa
+                if pymiere.objects.app.isDocumentOpen():
+                    break
+            except (AttributeError, Exception):
                 time.sleep(1)
                 if x == 19:
-                    assert False, "error running premiere"
+                    raise RuntimeError("Failed to open Premiere Pro document after 20 seconds")
         print("opened Premiere")
         project = pymiere.objects.app.project
         # create result sequence
@@ -388,7 +422,8 @@ class Base:
                         items[0], time_from_seconds(image_from_seconds)
                     )
                     image_from_seconds += 6
-            except:  # noqa
+            except Exception as e:
+                print(f"Error importing file {file}: {e}")
                 continue
 
         files_path = [
@@ -412,7 +447,8 @@ class Base:
                     items[0], time_from_seconds(image_from_seconds)
                 )
                 image_from_seconds += 0.5
-            except:  # noqa
+            except Exception as e:
+                print(f"Error importing article image {file}: {e}")
                 continue
         print("imported files")
         project.save()
